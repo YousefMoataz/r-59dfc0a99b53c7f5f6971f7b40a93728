@@ -336,6 +336,57 @@ def part_delete(root):
     w.settle()
     step(0 < big < 128 * 1024 and w.same(), "3,000 rows and 3,000 deletes: every message fits the broker (the largest %d bytes)" % big)
 
+    # A state from b is handled, but a's later independent state is not one b saw.
+    w = World(root)
+    a, b = w.a, w.b
+    b.sql("INSERT INTO bars VALUES (?,?,1)", S1, CID)
+    b.rows_out()
+    first, w.wire = w.wire, []
+    b.sql("DELETE FROM bars WHERE slice=? AND cid=?", S1, CID)
+    a.sql("INSERT INTO bars VALUES (?,?,?)", S1, CID, 999)  # active node's later row
+    w.wire = first
+    w.deliver()
+    b.rows_out(), w.deliver()
+    w.settle()
+    step(a.one("SELECT ts FROM bars WHERE slice=? AND cid=?", S1, CID) == 999 and w.same(),
+         "a delete cannot remove a later row its sender never saw; the row reaches the sender")
+
+    # The sender's bounded history has discarded the first delivered state.
+    w = World(root)
+    a, b = w.a, w.b
+    b.sql("INSERT INTO bars VALUES (?,?,1)", S1, CID)
+    b.rows_out(), w.deliver()
+    for i in range(2, 12):
+        b.sql("UPDATE bars SET ts=? WHERE slice=? AND cid=?", i, S1, CID)
+        b.rows_out(), w.deliver(lose=("primary",))
+    b.sql("DELETE FROM bars WHERE slice=? AND cid=?", S1, CID)
+    b.rows_out(), w.deliver()
+    w.settle()
+    step(not a.one("SELECT 1 FROM bars WHERE slice=? AND cid=?", S1, CID) and w.same(),
+         "a delete follows the last handled state even after more than eight lost states")
+
+    w = World(root)
+    a = w.a
+    a.sql("INSERT INTO bars VALUES (?,?,1)", S1, CID)
+    a.on()
+    N.apply_rows(a.c, [], [{"t": "bars", "k": [S1, CID]}], "older", w.term)
+    step(not a.one("SELECT 1 FROM bars WHERE slice=? AND cid=?", S1, CID),
+         "a delete from an older sender without v or was is applied")
+
+    # The pull's initial look is invalidated by a write immediately before its transaction.
+    w = World(root)
+    a, b = w.a, w.b
+    b.sql("INSERT INTO bars VALUES (?,?,1)", S1, CID)
+    w.settle()
+    a.sql("UPDATE bars SET ts=2 WHERE slice=? AND cid=?", S1, CID)
+    a.push()
+    def during_pull():
+        b.sql("UPDATE bars SET ts=3 WHERE slice=? AND cid=?", S1, CID)
+    Tx.before = during_pull
+    b.pull()
+    step(b.one("SELECT ts FROM bars WHERE slice=? AND cid=?", S1, CID) == 3,
+         "a write just before the pull transaction keeps the sender's row")
+
 
 def part_takeover(root):
     w = World(root)

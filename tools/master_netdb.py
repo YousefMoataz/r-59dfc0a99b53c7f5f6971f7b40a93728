@@ -124,8 +124,9 @@ def here(c, t, key):
 def apply_rows(c, rows, dels, who="", term=0):
     """The active master takes the rows of another master (who). Each names its number `v` (a later state of the row has a
     higher one: what this master took already, or a later one, is not taken again) and in `was` the states its sender
-    had before: it follows on those, whatever the clocks say. Else, and from an older master, the later copy of a row wins
-    (as in the 1.6 sync)."""
+    had before: it follows on those, whatever the clocks say. A state still held exactly as last handled from that sender
+    also follows, even when its `was` has fallen out of the sender's bounded history. Else, and from an older master, the
+    later copy of a row wins (as in the 1.6 sync)."""
     dbs = D()
     colsets = {t: set(dbs.cols(c, t)) for t in dbs.TABLES}
     stats = {"applied": 0, "kept_mine": 0, "bad": 0, "deleted": 0}
@@ -135,12 +136,14 @@ def apply_rows(c, rows, dels, who="", term=0):
     def verdict(t, key, h, x):
         """False: taken before, or it says nothing new; True: it follows on what is here; None: not known."""
         k, v, was = json.dumps(key, separators=(",", ":")), x.get("v") or 0, x.get("was") or [None]
-        last = c.execute("SELECT v FROM sync_taken WHERE tbl=? AND k=? AND who=?", (t, k, who)).fetchone()
+        last = c.execute("SELECT v, h FROM sync_taken WHERE tbl=? AND k=? AND who=?", (t, k, who)).fetchone()
         if v and last and v <= last[0]:
             return False
+        current = here(c, t, key)
+        follows = was[0] is not None and (current[:16] in was or last and current == last[1])
         c.execute("INSERT OR REPLACE INTO sync_taken (tbl, k, who, v, h, term, ts) VALUES (?,?,?,?,?,?,?)",
                   (t, k, who, v, h, term, now()))
-        if was[0] is not None and here(c, t, key)[:16] in was:
+        if follows:
             return True
         return False if h[:16] == was[0] else None         # changed there and changed back; changed here meanwhile
     with R.tx(c):
@@ -157,12 +160,17 @@ def apply_rows(c, rows, dels, who="", term=0):
             if t not in dbs.TABLES or not isinstance(k, list) or len(k) != len(dbs.TABLES[t]):
                 stats["bad"] += 1
                 continue
-            if verdict(t, k, "", x) is False:
+            v = verdict(t, k, "", x)
+            if v is False:
                 stats["kept_mine"] += 1
                 continue
-            c.execute("DELETE FROM %s WHERE %s" % (t, " AND ".join("%s=?" % y for y in dbs.TABLES[t])), k)
-            c.execute("DELETE FROM sync_base WHERE tbl=? AND k=?", (t, json.dumps(k, separators=(",", ":"))))
-            stats["deleted"] += 1              # (no delete of this master's own, should it lose the seat)
+            # Older senders have no `was`; retain their historical last-writer behavior.
+            if not x.get("was") or v is True:
+                c.execute("DELETE FROM %s WHERE %s" % (t, " AND ".join("%s=?" % y for y in dbs.TABLES[t])), k)
+                c.execute("DELETE FROM sync_base WHERE tbl=? AND k=?", (t, json.dumps(k, separators=(",", ":"))))
+                stats["deleted"] += 1          # (no delete of this master's own, should it lose the seat)
+            else:
+                stats["kept_mine"] += 1
     return stats
 
 
